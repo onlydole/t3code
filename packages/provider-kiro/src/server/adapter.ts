@@ -217,6 +217,23 @@ export interface KiroAdapterV2Options {
   readonly testHooks?: Parameters<typeof makeAcpAdapterV2>[0]["testHooks"];
 }
 
+/**
+ * Kiro advertises image prompts for every model, but Amazon Ergo is text-only and Kiro answers
+ * its image turns with HTTP 400 `Improperly formed request`.
+ */
+const isKiroTextOnlyModel = (modelId: string) => /\bamazon[.-]ergo\b/i.test(modelId);
+
+const kiroTextOnlyModel =
+  (defaultModel: Effect.Effect<string>): NonNullable<AcpAdapterV2Flavor["textOnlyModel"]> =>
+  (modelSelection) => {
+    const selected = modelSelection.model.trim();
+    const model =
+      selected.length === 0 || selected === KIRO_DEFAULT_MODEL
+        ? defaultModel
+        : Effect.succeed(selected);
+    return Effect.map(model, (id) => (isKiroTextOnlyModel(id) ? id : undefined));
+  };
+
 /** Kiro's `model` option once it advertises one. */
 const findKiroModelOption = (configOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption>) =>
   configOptions.find((option) => option.id === KIRO_MODEL_CONFIG_ID || option.category === "model");
@@ -547,6 +564,7 @@ function makeKiroAcpAdapterFlavor(options: KiroAdapterV2Options): AcpAdapterV2Fl
       });
     });
   const stripSteeringNote = makeKiroSteeringNoteFilter();
+  const defaultModel = options.defaultModel ?? Effect.succeed(KIRO_FALLBACK_DEFAULT_MODEL);
   return {
     driver: KIRO_PROVIDER,
     runtimeHarness: "Kiro",
@@ -563,9 +581,7 @@ function makeKiroAcpAdapterFlavor(options: KiroAdapterV2Options): AcpAdapterV2Fl
     extractSubagentUpdate: extractKiroSubagentUpdate,
     // See applyKiroModelSelection: `model` arrives after session/new.
     modelOptionArrivesLate: true,
-    applyModelSelection: applyKiroModelSelection(
-      options.defaultModel ?? Effect.succeed(KIRO_FALLBACK_DEFAULT_MODEL),
-    ),
+    applyModelSelection: applyKiroModelSelection(defaultModel),
     // The generic option loop runs after the model write, and an agent write
     // there would put the agent's own model back.
     ownedModelOptionIds: ["reasoningEffort", KIRO_AGENT_CONFIG_ID],
@@ -584,6 +600,7 @@ function makeKiroAcpAdapterFlavor(options: KiroAdapterV2Options): AcpAdapterV2Fl
     steering: kiroSteering,
     forkFromTurn: kiroForkFromTurn,
     // Kiro V3 advertises `promptCapabilities.image`; the shared adapter reads it.
+    textOnlyModel: kiroTextOnlyModel(defaultModel),
     ...(options.assertComplete === undefined ? {} : { assertComplete: options.assertComplete }),
   };
 }

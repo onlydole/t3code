@@ -36,6 +36,7 @@ import type * as EffectAcpSchema from "effect-acp/compat";
 
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
+import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import {
@@ -304,6 +305,8 @@ const runKiroScript = Effect.fn("runKiroScript")(function* (input: {
   /** Option selections (e.g. reasoningEffort) for the session and `startTurn`. */
   readonly options?: ModelSelection["options"];
   readonly runtimeMode?: RuntimeMode;
+  /** Kiro's id for "Kiro default", as the provider snapshot reads it. */
+  readonly defaultModel?: string;
   /** Holds the script's inbound frames at labels the test releases. */
   readonly replayGate?: ProviderReplayGate;
   readonly testHooks?: Parameters<typeof makeKiroAdapterV2>[0]["testHooks"];
@@ -319,6 +322,11 @@ const runKiroScript = Effect.fn("runKiroScript")(function* (input: {
       ordinal: number,
       model: string,
       options?: ModelSelection["options"],
+    ) => Effect.Effect<void, ProviderAdapterV2Error>;
+    /** Starts turn `ordinal` on `model` with one image attached. */
+    readonly startImageTurnOn: (
+      ordinal: number,
+      model: string,
     ) => Effect.Effect<void, ProviderAdapterV2Error>;
     /** Runs T3's compact action as turn `ordinal`. */
     readonly compact: (ordinal: number) => Effect.Effect<void, ProviderAdapterV2Error>;
@@ -357,6 +365,9 @@ const runKiroScript = Effect.fn("runKiroScript")(function* (input: {
     settings: ENABLED_KIRO_SETTINGS,
     environment: {},
     selfInvocation: yield* resolveSelfInvocation(),
+    ...(input.defaultModel === undefined
+      ? {}
+      : { defaultModel: Effect.succeed(input.defaultModel) }),
     makeRuntime: (runtimeInput) =>
       makeAcpReplayRuntime({
         transcript,
@@ -401,6 +412,7 @@ const runKiroScript = Effect.fn("runKiroScript")(function* (input: {
       model: string,
       options?: ModelSelection["options"],
       text = "Say hello",
+      attachments: ProviderAdapterV2TurnInput["message"]["attachments"] = [],
     ): ProviderAdapterV2TurnInput => {
       const suffix = `${threadId}:${ordinal}`;
       const turnSelection = { instanceId, model, ...(options === undefined ? {} : { options }) };
@@ -440,7 +452,7 @@ const runKiroScript = Effect.fn("runKiroScript")(function* (input: {
           creationSource: "web",
           messageId: MessageId.make(`message:${suffix}`),
           text,
-          attachments: [],
+          attachments,
         },
         modelSelection: turnSelection,
         runtimePolicy,
@@ -448,6 +460,18 @@ const runKiroScript = Effect.fn("runKiroScript")(function* (input: {
     };
     const startTurnOn = (ordinal: number, model: string, options?: ModelSelection["options"]) =>
       session.startTurn(turnInput(ordinal, model, options));
+    const startImageTurnOn = (ordinal: number, model: string) =>
+      session.startTurn(
+        turnInput(ordinal, model, undefined, "What is in this picture?", [
+          {
+            type: "image",
+            id: `screenshot-${ordinal}`,
+            name: "screenshot.jpg",
+            mimeType: "image/jpeg",
+            sizeBytes: 8,
+          },
+        ]),
+      );
     const compact = (ordinal: number) =>
       session.compactThread === undefined
         ? Effect.die("Kiro adapter does not offer compactThread")
@@ -458,6 +482,7 @@ const runKiroScript = Effect.fn("runKiroScript")(function* (input: {
       events: session.events,
       startTurn: startTurnOn(1, modelSelection.model, input.options),
       startTurnOn,
+      startImageTurnOn,
       compact,
       interrupt: (providerTurnId) => session.interruptTurn({ providerThread, providerTurnId }),
       respond: (requestId, decision) => session.respondToRuntimeRequest({ requestId, decision }),
@@ -1403,6 +1428,45 @@ describe("KiroAdapterV2 unknown model", () => {
             assert.equal(terminal.failure.code, "-32000");
           }),
       });
+    }).pipe(Effect.provide(testLayer)),
+  );
+});
+
+describe("KiroAdapterV2 text-only model", () => {
+  const sessionOptions = [autopilotOption("on"), modeOption];
+  const refusedImage = (turn: Effect.Effect<void, ProviderAdapterV2Error>, model: string) =>
+    Effect.gen(function* () {
+      const exit = yield* Effect.exit(turn);
+      const error = Exit.isFailure(exit) ? Cause.squash(exit.cause) : undefined;
+      assert.instanceOf(error, ProviderAdapterTurnStartError);
+      const refused = error as ProviderAdapterTurnStartError;
+      assert.isTrue(refused.refusedBeforePrompt);
+      assert.equal(
+        makeProviderFailure({ cause: refused }).message,
+        `The model "${model}" does not accept images. Remove the image or choose a model that accepts images, then send again.`,
+      );
+    });
+
+  it.effect("refuses an image for Amazon Ergo before Kiro sees it, and keeps Ergo for text", () =>
+    runKiroScript({
+      scenario: "ergo-image",
+      // Kiro's default is Ergo, so "Kiro default" resolves to it too.
+      defaultModel: "amazon-ergo",
+      frames: [
+        ...openSessionFrames({ initialize: KIRO_V3_INITIALIZE, configOptions: sessionOptions }),
+        // Only the text turn reaches Kiro; no frame carries the refused images.
+        turnPrompt,
+        update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } }),
+        answer("session/prompt", { stopReason: "end_turn" }),
+        ...closeSession,
+      ],
+      drive: ({ events, startTurnOn, startImageTurnOn }) =>
+        Effect.gen(function* () {
+          yield* refusedImage(startImageTurnOn(1, "default"), "amazon-ergo");
+          yield* refusedImage(startImageTurnOn(1, "amazon-ergo"), "amazon-ergo");
+          yield* startTurnOn(1, "default");
+          assert.equal(terminalStatus(yield* collectTurn(events)), "completed");
+        }),
     }).pipe(Effect.provide(testLayer)),
   );
 });

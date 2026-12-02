@@ -363,6 +363,17 @@ class AcpModelSelectionError extends Schema.TaggedError<AcpModelSelectionError>(
 }
 
 const isAcpModelSelectionError = Schema.is(AcpModelSelectionError);
+
+class AcpModelImageInputError extends Schema.TaggedError<AcpModelImageInputError>()(
+  "AcpModelImageInputError",
+  { model: Schema.String },
+) {
+  override get message(): string {
+    return `The model "${this.model}" does not accept images. Remove the image or choose a model that accepts images, then send again.`;
+  }
+}
+
+const isAcpModelImageInputError = Schema.is(AcpModelImageInputError);
 const isProviderCompactionUnsupportedError = Schema.is(
   ProviderAdapter.ProviderCompactionUnsupportedError,
 );
@@ -373,7 +384,9 @@ const isProviderCompactionUnsupportedError = Schema.is(
  * server keeps its recovery for them.
  */
 const refusedWithSessionIntact = (cause: unknown) =>
-  isAcpModelSelectionError(cause) || isProviderCompactionUnsupportedError(cause);
+  isAcpModelSelectionError(cause) ||
+  isAcpModelImageInputError(cause) ||
+  isProviderCompactionUnsupportedError(cause);
 
 /** A prompt-steered turn spans several prompts, each reporting its own usage. */
 function addAcpUsage(
@@ -810,6 +823,11 @@ export interface AcpAdapterV2Flavor {
    * fail before `session/prompt`.
    */
   readonly supportsImagePrompts?: boolean;
+  /**
+   * Names the turn's model when it cannot read images, for agents that advertise image prompts
+   * for every model. A turn with images on that model is refused before the session is touched.
+   */
+  readonly textOnlyModel?: (modelSelection: ModelSelection) => Effect.Effect<string | undefined>;
   /**
    * True when this session's native system prompt carries T3's PR-linking instructions, so
    * turns omit them. Must use the same negotiated check that sent them on session setup.
@@ -11066,6 +11084,15 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 detail: `ACP provider turn ${existing.providerTurnId} is still active`,
                 reason: "previous_turn_active",
               });
+            }
+            if (
+              flavor.textOnlyModel !== undefined &&
+              turnInput.message.attachments.some(isProviderNativeImageAttachment)
+            ) {
+              const textOnlyModel = yield* flavor.textOnlyModel(turnInput.modelSelection);
+              if (textOnlyModel !== undefined) {
+                return yield* new AcpModelImageInputError({ model: textOnlyModel });
+              }
             }
             useProviderThreadIdentity(turnInput.providerThread);
             // load/resume can invoke client methods; install the incoming policy before activation.
